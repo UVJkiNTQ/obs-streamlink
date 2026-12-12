@@ -17,7 +17,7 @@
 #pragma once
 
 extern "C" {
-#include <util/circlebuf.h>
+#include "circlebuf.h"
 #ifdef _MSC_VER
 #pragma warning(push)
 #pragma warning(disable : 4244)
