@@ -6,9 +6,17 @@ set(CMAKE_MODULE_PATH "${PROJECT_SOURCE_DIR}")
 
 find_package(FFmpeg REQUIRED
     COMPONENTS avcodec avfilter avdevice avutil swscale avformat swresample)
-find_package(Python3 3.8 EXACT REQUIRED COMPONENTS Interpreter Development)
-find_library(Python3Gen NAME "python38.lib" PATHS "${Python3_LIBRARY_DIRS}" NO_DEFAULT_PATH)
-#find_library(Python3Gen_Debug NAME "python38_d.lib" PATHS "${Python3_LIBRARY_DIRS}" NO_DEFAULT_PATH)
+# Streamlink 8.x requires Python >= 3.10. Keep this in sync with
+# obs_streamlink_python_ver in obs-streamlink.h and the bundled runtime
+# directory (data/Python312).
+find_package(Python3 3.12 EXACT REQUIRED COMPONENTS Interpreter Development)
+find_library(Python3Gen NAME "python312.lib" PATHS "${Python3_LIBRARY_DIRS}" NO_DEFAULT_PATH)
+#find_library(Python3Gen_Debug NAME "python312_d.lib" PATHS "${Python3_LIBRARY_DIRS}" NO_DEFAULT_PATH)
+if(NOT Python3Gen)
+    # Some CMake/Python layouts only expose the import library through
+    # Python3_LIBRARIES instead of Python3_LIBRARY_DIRS.
+    set(Python3Gen "${Python3_LIBRARIES}")
+endif()
 
 set(CMAKE_INCLUDE_CURRENT_DIR ON)
 
@@ -22,18 +30,17 @@ add_library(obs-streamlink SHARED
 )
 target_include_directories(obs-streamlink PRIVATE
     "${FFMPEG_INCLUDE_DIRS}"
-    "${W32_PTHREADS_INCLUDES}"
     "${LIBOBS_INCLUDE_DIR}"
-    "${OBS_FRONTEND_INCLUDE_DIR}"
+    "${W32_PTHREADS_INCLUDE_DIR}"
     "${Python3_INCLUDE_DIRS}"
     "deps/"
 )
 
 target_compile_options(obs-streamlink PUBLIC "/utf-8")
 target_link_options(obs-streamlink PUBLIC
-        "/NODEFAULTLIB:python38_d.lib"
+        "/NODEFAULTLIB:python312_d.lib"
         "/NODEFAULTLIB:python3_d.lib"
-        "/NODEFAULTLIB:python38.lib"
+        "/NODEFAULTLIB:python312.lib"
         "/NODEFAULTLIB:python3.lib"
 
         "/NODEFAULTLIB:avcodec.lib"
@@ -44,7 +51,7 @@ target_link_options(obs-streamlink PUBLIC
         "/NODEFAULTLIB:swresample.lib"
         "/NODEFAULTLIB:swscale.lib"
 
-        "/DELAYLOAD:python38.dll"
+        "/DELAYLOAD:python312.dll"
         "/DELAYLOAD:avcodec-59.dll"
         "/DELAYLOAD:avdevice-59.dll"
         "/DELAYLOAD:avfilter-8.dll"
@@ -57,7 +64,6 @@ target_link_options(obs-streamlink PUBLIC
 target_link_libraries(obs-streamlink PRIVATE
     "${LIBOBS_LIB}"
     "${W32_PTHREADS_LIB}"
-    "${OBS_FRONTEND_LIB}"
     "${FFMPEG_LIBRARIES}"
     delayimp)
 if (CMAKE_BUILD_TYPE STREQUAL "Debug")

@@ -1,8 +1,11 @@
 // ReSharper disable CppMemberFunctionMayBeConst
 
 #include "python-streamlink.h"
+#include "obs-streamlink.h"
 #include <obs-module.h>
 
+#include <filesystem>
+#include <string>
 #include <Windows.h>
 namespace streamlink {
     bool loaded = false;
@@ -53,33 +56,64 @@ namespace streamlink {
 
     void Initialize()
     {
-        auto FireInitializationFailure = [](bool log = true) -> void
+        auto FireInitializationFailure = [](const std::string& detail, bool log = true) -> void
         {
             loaded = false;
             loadingFailed = true;
             if (log)
-                LogFailure();
-            PyEval_ReleaseThread(PyThreadState_Get());
+                blog(LOG_ERROR, ("[Streamlink Source]: Failed to initialize streamlink plugin: " + detail).c_str());
         };
+
         if (!Py_IsInitialized())
         {
             // TODO make this configurable via properties.
             std::string data_path = obs_get_module_data_path(obs_current_module());
-            std::string python_path = data_path.append("/Python38");
-            std::wstring widstr = std::wstring(python_path.begin(), python_path.end());
-            Py_SetPythonHome(widstr.c_str());
+            std::filesystem::path python_path =
+                std::filesystem::path(data_path) / std::filesystem::path(obs_streamlink_python_ver);
+            std::wstring python_home = python_path.wstring();
+
+#if PY_VERSION_HEX >= 0x030B0000
+            // Py_SetPythonHome() is deprecated since Python 3.11 and removed
+            // in Python 3.13, so configure the interpreter via PyConfig.
+            PyConfig config;
+            PyConfig_InitPythonConfig(&config);
+            config.parse_argv = 0;
+            config.use_environment = 0;
+            config.write_bytecode = 0;
+
+            PyStatus status = PyConfig_SetString(&config, &config.home, python_home.c_str());
+            if (PyStatus_Exception(status))
+            {
+                const std::string message = status.err_msg ? status.err_msg : "PyConfig_SetString failed";
+                PyConfig_Clear(&config);
+                return FireInitializationFailure(message);
+            }
+
+            status = Py_InitializeFromConfig(&config);
+            PyConfig_Clear(&config);
+            if (PyStatus_Exception(status))
+                return FireInitializationFailure(status.err_msg ? status.err_msg : "Py_InitializeFromConfig failed");
+
+            // Release the GIL so other OBS threads can acquire it through
+            // PyGILState_Ensure() (see ThreadGIL).
+            PyEval_SaveThread();
+#else
+            Py_SetPythonHome(python_home.c_str());
             Py_Initialize();
+            PyEval_ReleaseThread(PyThreadState_Get());
+#endif
         }
 
+        ThreadGIL state;
         module = PyImport_ImportModule("streamlink");
-        if (module == nullptr) return FireInitializationFailure();
+        if (module == nullptr) return FireInitializationFailure(GetExceptionInfo());
 
         methods::new_session = PyObject_GetAttrString(module, static_cast<const char*>("Streamlink"));
-        if (methods::new_session == nullptr) return FireInitializationFailure();
-        if (!PyCallable_Check(methods::new_session)) return FireInitializationFailure(false);
+        if (methods::new_session == nullptr) return FireInitializationFailure(GetExceptionInfo());
+        if (!PyCallable_Check(methods::new_session))
+            return FireInitializationFailure("streamlink.Streamlink is not callable", false);
 
         loaded = true;
-        PyEval_ReleaseThread(PyThreadState_Get());
     }
     
     PyObjectHolder::PyObjectHolder(PyObject* underlying, bool inc) : underlying(underlying)

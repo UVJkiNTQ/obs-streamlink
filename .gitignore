@@ -89,6 +89,7 @@ vendor/luajit/src/luajit
 .vs
 .vscode
 data/Python38/*
+data/Python312/*
 release
 
 src/generated

@@ -2,7 +2,7 @@
 
 <p align="center"><h1>About the OBS 28 port and cross-platform support</h1></p>
 
-The support for OBS 28 has been done. You're extremely welcomed to post your feedbacks!
+The support for OBS 28 has been done. The plugin now targets OBS 33, and the embedded runtime has been updated to **Python 3.12 + Streamlink 8.x** (Streamlink 8 requires Python >= 3.10). You're extremely welcomed to post your feedbacks!
 
 For the macOS support, since I don't own a mac, currently I can't provide support for it (notably, some nasty delayed dynamic loading is required, so it's more thing to do than just compile a binary using CMake).
 
@@ -48,11 +48,21 @@ For the macOS support, since I don't own a mac, currently I can't provide suppor
 
 ## 🔔 Requirements
 
-OBS Only (>=28.0).
+OBS Only (tested with OBS 33, requires >=28.0). The plugin ships its own Python 3.12 runtime, so no system Python is needed.
 
 ## 💨 Install
 
 Just download the installer from the [latest release](https://github.com/dd-center/obs-streamlink/releases/latest) and run it. The installer will check and verify the OBS install path automatically so just click next and finish.
+
+## 🛠 Building (Windows)
+
+A GitHub Actions workflow (`.github/workflows/build-windows.yml`) builds the plugin on `windows-2022`. Fork the repo, enable Actions in the fork, then push to `master` (or run the workflow manually). It produces:
+
+- `obs-streamlink-windows-x64-dll` – the plugin DLL only.
+- `obs-streamlink-obs33-windows-x64` – a ready-to-use OBS 33 package (`plugins/obs-streamlink/` with Python 3.12, Streamlink and FFmpeg 5.1). Extract it over the portable OBS root, or over `%ProgramData%\obs-studio` for an installed OBS.
+
+The workflow takes OBS 33 headers from the `obs-studio` git tag, generates the `obs.lib`/`w32-pthreads.lib` import libraries from the official OBS 33 release, and uses FFmpeg 5.1.2 from `obs-deps` because the bundled `media-playback` code targets `avcodec-59`.
+
 
 ## 👉 Usage
 
@@ -64,7 +74,7 @@ Just download the installer from the [latest release](https://github.com/dd-cent
 
 - If custom Streamlink arguments is needed, put it in an JSON object, for example: `{"http-proxy":"http://localhost:1080", "https-proxy":"http://localhost:1080", "ffmpeg-verbose": true, "ffmpeg-verbose-path": "test.txt"}`
 
-- If you want to add custom plugins, place the `.py` files in `(obs installation path)data/obs-plugins/obs-streamlink/Python38/Lib/site-packages/streamlink/plugins`. `plugin-dirs` Streamlink option is not supported.
+- If you want to add custom plugins, place the `.py` files in the bundled runtime's `streamlink/plugins` directory, e.g. `(OBS root)plugins/obs-streamlink/data/Python312/Lib/site-packages/streamlink/plugins` (OBS 33 layout) or `(OBS root)data/obs-plugins/obs-streamlink/Python312/Lib/site-packages/streamlink/plugins` (legacy layout). `plugin-dirs` Streamlink option is not supported.
 
 ## ⚡ Performance
 

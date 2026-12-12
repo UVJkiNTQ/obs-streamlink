@@ -1,0 +1,158 @@
+name: Build (Windows x64)
+
+# Fork + push (or "Run workflow") will build the plugin on GitHub-hosted
+# Windows runners. The build uses:
+#   - OBS 33 headers and import libraries generated from the official release
+#   - the FFmpeg 5.1.2 MSVC shared build from obs-deps (matches avcodec-59 etc.)
+#   - Python 3.12 (matching the bundled data/Python312 runtime)
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  OBS_VERSION: "33.0.3"
+  OBS_DEPS_VERSION: "2023-01-06"
+  STREAMLINK_VERSION: "8.6.3"
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout plugin
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up MSVC tools
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Download OBS 33 headers, OBS runtime and FFmpeg 5.1
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git clone --depth 1 --branch $env:OBS_VERSION https://github.com/obsproject/obs-studio.git obs-src
+          $obsZip = "OBS-Studio-$env:OBS_VERSION-Windows-x64.zip"
+          $ffmpegZip = "windows-deps-$env:OBS_DEPS_VERSION-x64.zip"
+          curl.exe -fsSL --retry 3 -o obs.zip "https://github.com/obsproject/obs-studio/releases/download/$env:OBS_VERSION/$obsZip"
+          curl.exe -fsSL --retry 3 -o ffmpeg-deps.zip "https://github.com/obsproject/obs-deps/releases/download/$env:OBS_DEPS_VERSION/$ffmpegZip"
+          # Only the two DLLs we need import libraries for.
+          7z x obs.zip -y -oobs-dist "bin/64bit/obs.dll" "bin/64bit/w32-pthreads.dll" | Out-Null
+          7z x ffmpeg-deps.zip -y -offmpeg-deps | Out-Null
+          if (-not (Test-Path "obs-src/libobs/obs.h")) { throw "OBS 33 headers missing" }
+          if (-not (Test-Path "ffmpeg-deps/include/libavcodec/avcodec.h")) { throw "FFmpeg 5.1 headers missing" }
+          if (-not (Test-Path "ffmpeg-deps/lib/avcodec.lib")) { throw "FFmpeg 5.1 import libs missing" }
+
+      - name: Stage OBS SDK (headers + generated import libs)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path 'obs-sdk/lib' | Out-Null
+          Copy-Item -Recurse 'obs-src/libobs' 'obs-sdk/libobs'
+          New-Item -ItemType Directory -Force -Path 'obs-sdk/deps' | Out-Null
+          Copy-Item -Recurse 'obs-src/deps/w32-pthreads' 'obs-sdk/deps/w32-pthreads'
+
+          function New-ImportLib([string]$Dll, [string]$OutLib) {
+            $def = [IO.Path]::ChangeExtension($OutLib, '.def')
+            $lines = & dumpbin.exe /nologo /exports $Dll
+            if ($LASTEXITCODE -ne 0) { throw "dumpbin failed for $Dll" }
+            $names = @(foreach ($line in $lines) {
+              if ($line -match '^\s+\d+\s+[0-9A-Fa-f]+\s+[0-9A-Fa-f]+\s+(\S+)') { $Matches[1] }
+            })
+            if ($names.Count -eq 0) { throw "No exports found in $Dll" }
+            $defLines = @("LIBRARY `"$([IO.Path]::GetFileName($Dll))`"", 'EXPORTS') + ($names | ForEach-Object { "  $_" })
+            Set-Content -LiteralPath $def -Value $defLines -Encoding ascii
+            & lib.exe /nologo /Brepro /machine:x64 "/def:$def" "/out:$OutLib"
+            if ($LASTEXITCODE -ne 0) { throw "lib.exe failed for $Dll" }
+          }
+
+          New-ImportLib 'obs-dist/bin/64bit/obs.dll' 'obs-sdk/lib/obs.lib'
+          New-ImportLib 'obs-dist/bin/64bit/w32-pthreads.dll' 'obs-sdk/lib/w32-pthreads.lib'
+
+      - name: Configure
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $obsSdk = (Resolve-Path 'obs-sdk').Path
+          $ffmpegPath = (Resolve-Path 'ffmpeg-deps').Path
+          cmake -S . -B build -G "Visual Studio 17 2022" -A x64 `
+            "-DPython3_ROOT_DIR=$env:pythonLocation" `
+            "-DFFMPEG_PATH=$ffmpegPath" `
+            "-DLIBOBS_INCLUDE_DIR=$obsSdk/libobs" `
+            "-DW32_PTHREADS_INCLUDE_DIR=$obsSdk/deps/w32-pthreads" `
+            "-DLIBOBS_LIB=$obsSdk/lib/obs.lib" `
+            "-DW32_PTHREADS_LIB=$obsSdk/lib/w32-pthreads.lib"
+          if ($LASTEXITCODE -ne 0) { throw "CMake configure failed" }
+
+      - name: Build
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cmake --build build --config Release --parallel
+          if ($LASTEXITCODE -ne 0) { throw "Build failed" }
+          if (-not (Test-Path 'build/Release/obs-streamlink.dll')) { throw "obs-streamlink.dll was not produced" }
+
+      - name: Upload plugin DLL
+        uses: actions/upload-artifact@v4
+        with:
+          name: obs-streamlink-windows-x64-dll
+          path: build/Release/obs-streamlink.dll
+          if-no-files-found: error
+
+      - name: Assemble OBS 33 plugin package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # OBS 33 plugin layout: <OBS root>/plugins/<name>/<name>.dll with data
+          # in <OBS root>/plugins/<name>/data. This works for portable OBS
+          # (extract over the OBS root) and installed OBS (extract over
+          # %ProgramData%\obs-studio).
+          $pluginRoot = 'package/plugins/obs-streamlink'
+          $dataRoot = "$pluginRoot/data"
+          New-Item -ItemType Directory -Force -Path $dataRoot, "$dataRoot/locale", "$dataRoot/ffmpeg" | Out-Null
+          Copy-Item 'build/Release/obs-streamlink.dll' "$pluginRoot/"
+          Copy-Item -Recurse 'data/locale/*' "$dataRoot/locale/"
+          Copy-Item 'ffmpeg-deps/bin/av*.dll', 'ffmpeg-deps/bin/sw*.dll' "$dataRoot/ffmpeg/"
+
+          $pyVersion = (& python -c "import platform; print(platform.python_version())").Trim()
+          $embedZip = "python-$pyVersion-embed-amd64.zip"
+          curl.exe -fsSL --retry 3 -o $embedZip "https://www.python.org/ftp/python/$pyVersion/$embedZip"
+          7z x $embedZip -y "-o$dataRoot/Python312" | Out-Null
+
+          $sitePackages = "$dataRoot/Python312/Lib/site-packages"
+          New-Item -ItemType Directory -Force -Path $sitePackages | Out-Null
+          python -m pip install --disable-pip-version-check --no-compile --only-binary=:all: `
+            --target $sitePackages "streamlink==$env:STREAMLINK_VERSION"
+          if ($LASTEXITCODE -ne 0) { throw "pip install streamlink failed" }
+
+          # Make the embeddable runtime import packages from Lib\site-packages.
+          $pth = Get-ChildItem -Path "$dataRoot/Python312" -Filter 'python*._pth' | Select-Object -First 1
+          if (-not $pth) { throw "python._pth not found" }
+          $lines = Get-Content -LiteralPath $pth.FullName
+          $lines = $lines | ForEach-Object { $_ -replace '^#\s*import site\s*$', 'import site' }
+          if (-not ($lines | Where-Object { $_ -match '^Lib\\site-packages$' })) { $lines += 'Lib\site-packages' }
+          Set-Content -LiteralPath $pth.FullName -Value $lines -Encoding ascii
+
+          # Sanity check that the bundled runtime can import Streamlink.
+          & "$dataRoot/Python312/python.exe" -c "import streamlink, sys; print('streamlink', streamlink.__version__)"
+          if ($LASTEXITCODE -ne 0) { throw "Bundled Python cannot import streamlink" }
+
+          Compress-Archive -Path 'package/*' -DestinationPath 'obs-streamlink-obs33-windows-x64.zip'
+
+      - name: Upload OBS 33 plugin package
+        uses: actions/upload-artifact@v4
+        with:
+          name: obs-streamlink-obs33-windows-x64
+          path: obs-streamlink-obs33-windows-x64.zip
+          if-no-files-found: error

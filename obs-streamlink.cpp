@@ -21,9 +21,10 @@ bool obs_module_load(void)
 {
 	std::string data_path = obs_get_module_data_path(obs_current_module());
 	obs_streamlink_data_path = data_path;
-	if (!std::filesystem::exists(obs_streamlink_data_path / obs_streamlink_python_ver))
+	const std::string python_dir(obs_streamlink_python_ver);
+	if (!std::filesystem::exists(obs_streamlink_data_path / std::filesystem::path(obs_streamlink_python_ver)))
 	{
-		blog(LOG_ERROR, "[Streamlink Source] Failed to initialize streamlink source!! Python38 not found in plugin data path.");
+		blog(LOG_ERROR, "[Streamlink Source] Failed to initialize streamlink source!! %s not found in plugin data path.", python_dir.c_str());
 		return false;
 	}
 
