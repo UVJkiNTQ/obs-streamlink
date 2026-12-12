@@ -299,6 +299,8 @@ static bool mp_media_prepare_frames(mp_media_t *m)
 			}
 		}
 
+		m->obsframe.data[0] = NULL;
+
 		if (m->has_video && !mp_decode_frame(&m->v))
 			return false;
 		if (m->has_audio && !mp_decode_frame(&m->a))
@@ -410,6 +412,12 @@ static void mp_media_next_video(mp_media_t *m, bool preload)
 		return;
 	}
 
+	if (!f->width || !f->height) {
+		blog(LOG_WARNING, "MP: invalid video frame size %dx%d",
+		     f->width, f->height);
+		return;
+	}
+
 	bool flip = false;
 	if (m->swscale) {
 		int ret = sws_scale(m->swscale, (const uint8_t *const *)f->data,
@@ -470,11 +478,18 @@ static void mp_media_next_video(mp_media_t *m, bool preload)
 	frame->timestamp = m->base_ts + d->frame_pts - m->start_ts +
 			   m->play_sys_ts - base_sys_ts;
 
+	if (frame->width == 0) {
+		blog(LOG_INFO,
+		     "MP: first video frame: %dx%d av_format=%d obs_format=%d colorspace=%d range=%d color_trc=%d",
+		     f->width, f->height, f->format, new_format, new_space,
+		     new_range, f->color_trc);
+	}
+
 	frame->width = f->width;
 	frame->height = f->height;
 	frame->max_luminance = d->max_luminance;
 	frame->flip = flip;
-	frame->flags |= m->is_linear_alpha ? OBS_SOURCE_FRAME_LINEAR_ALPHA : 0;
+	frame->flags = m->is_linear_alpha ? OBS_SOURCE_FRAME_LINEAR_ALPHA : 0;
 	switch (f->color_trc) {
 	case AVCOL_TRC_BT709:
 	case AVCOL_TRC_GAMMA22:
@@ -748,6 +763,16 @@ static bool init_avformat(mp_media_t *m)
 	m->reconnecting = false;
 	m->has_video = mp_decode_init(m, AVMEDIA_TYPE_VIDEO, m->hw);
 	m->has_audio = mp_decode_init(m, AVMEDIA_TYPE_AUDIO, m->hw);
+
+	if (m->has_video)
+		blog(LOG_INFO, "MP: video decoder '%s' (%s)",
+		     m->v.codec ? m->v.codec->name : "?",
+		     m->v.hw ? "hardware" : "software");
+	else
+		blog(LOG_WARNING, "MP: no usable video stream/decoder");
+	if (m->has_audio)
+		blog(LOG_INFO, "MP: audio decoder '%s'",
+		     m->a.codec ? m->a.codec->name : "?");
 
 	if (!m->has_video && !m->has_audio) {
 		blog(LOG_WARNING,

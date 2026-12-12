@@ -286,6 +286,7 @@ int streamlink_open(streamlink_source_t* c) {
 			FF_LOG(LOG_WARNING, "No streams found for live url %s", c->live_room_url);
 			return -1;
 		}
+		FF_LOG(LOG_INFO, "Selected stream definition '%s'", pref->first.c_str());
 		auto udly = pref->second.Open();
 		c->stream = new streamlink::Stream(udly);
 	}catch (std::exception & ex) {
@@ -511,6 +512,12 @@ static void streamlink_source_destroy(void *data)
 static void streamlink_source_show(void *data)
 {
     auto s = static_cast<streamlink_source_t*>(data);
+	// hide() stops the media and closes the underlying stream, but keeps
+	// media_valid set. Reopen everything if the stream was closed.
+	if (s->media_valid && s->stream == nullptr) {
+		mp_media_free(&s->media);
+		s->media_valid = false;
+	}
 	streamlink_source_start(s);
 }
 

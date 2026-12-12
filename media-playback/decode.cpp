@@ -79,24 +79,20 @@ static void init_hw_decoder(struct mp_decode *d, AVCodecContext *c)
 }
 #endif
 
-static int mp_open_codec(struct mp_decode *d, bool hw)
+static int open_codec_context(struct mp_decode *d, bool hw,
+			      AVCodecContext **out)
 {
-	AVCodecContext *c;
-	int ret;
-
-#if LIBAVFORMAT_VERSION_INT >= AV_VERSION_INT(57, 40, 101)
-	c = avcodec_alloc_context3(d->codec);
+	AVCodecContext *c = avcodec_alloc_context3(d->codec);
 	if (!c) {
 		blog(LOG_WARNING, "MP: Failed to allocate context");
 		return -1;
 	}
 
-	ret = avcodec_parameters_to_context(c, d->stream->codecpar);
-	if (ret < 0)
-		goto fail;
-#else
-	c = d->stream->codec;
-#endif
+	int ret = avcodec_parameters_to_context(c, d->stream->codecpar);
+	if (ret < 0) {
+		avcodec_free_context(&c);
+		return ret;
+	}
 
 	d->hw = false;
 
@@ -114,16 +110,53 @@ static int mp_open_codec(struct mp_decode *d, bool hw)
 		c->thread_count = 0;
 
 	ret = avcodec_open2(c, d->codec, NULL);
-	if (ret < 0)
-		goto fail;
+	if (ret < 0) {
+		const bool was_hw = d->hw;
+		avcodec_free_context(&c);
+
+#ifdef USE_NEW_HARDWARE_CODEC_METHOD
+		if (d->hw_ctx) {
+			av_buffer_unref(&d->hw_ctx);
+			d->hw_ctx = NULL;
+		}
+#endif
+		d->hw = false;
+
+		if (was_hw) {
+			blog(LOG_WARNING,
+			     "MP: Hardware decoder failed to open, retrying with software decoding");
+			return open_codec_context(d, false, out);
+		}
+
+		return ret;
+	}
+
+	*out = c;
+	return 0;
+}
+
+static int mp_open_codec(struct mp_decode *d, bool hw)
+{
+	AVCodecContext *c = NULL;
+	int ret;
+
+#if LIBAVFORMAT_VERSION_INT >= AV_VERSION_INT(57, 40, 101)
+	ret = open_codec_context(d, hw, &c);
+	if (ret < 0) {
+		avcodec_free_context(&d->decoder);
+		return ret;
+	}
+#else
+	c = d->stream->codec;
+	d->hw = false;
+	ret = avcodec_open2(c, d->codec, NULL);
+	if (ret < 0) {
+		avcodec_free_context(&d->decoder);
+		return ret;
+	}
+#endif
 
 	d->decoder = c;
-	return ret;
-
-fail:
-	avcodec_free_context(&c);
-	avcodec_free_context(&d->decoder);
-
 	return ret;
 }
 
