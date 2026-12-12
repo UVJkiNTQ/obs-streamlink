@@ -30,7 +30,7 @@ namespace streamlink {
 
     std::string PyStringToString(PyObject* pyStr)
     {
-        ssize_t len;
+        Py_ssize_t len;
         auto cstr = PyUnicode_AsUTF8AndSize(pyStr, &len);
         auto str = std::string(cstr, len);
 
@@ -165,7 +165,7 @@ namespace streamlink {
         auto resultGuard = PyObjectHolder(result, false);
 
         char* buf1;
-        ssize_t readLen;
+        Py_ssize_t readLen;
         PyBytes_AsStringAndSize(result, &buf1, &readLen);
         std::memcpy(buf, buf1, readLen);
 
@@ -256,7 +256,7 @@ namespace streamlink {
         if (!PyCallable_Check(streamsCallable)) throw invalid_underlying_object();
 
         if (!loaded) throw not_loaded();
-        auto urlStrObj = PyUnicode_FromStringAndSize(url.c_str(), static_cast<ssize_t>(url.size()));
+        auto urlStrObj = PyUnicode_FromStringAndSize(url.c_str(), static_cast<Py_ssize_t>(url.size()));
         auto urlStrObjGuard = PyObjectHolder(urlStrObj, false);
         auto args = PyTuple_Pack(1, urlStrObj);
         auto argsGuard = PyObjectHolder(args, false);
@@ -289,7 +289,7 @@ namespace streamlink {
 void streamlink::Session::SetOption(std::string const& name, PyObject* value)
 {
     if (!loaded) throw not_loaded();
-    auto nameObj = PyUnicode_FromStringAndSize(name.c_str(), static_cast<ssize_t>(name.size()));
+    auto nameObj = PyUnicode_FromStringAndSize(name.c_str(), static_cast<Py_ssize_t>(name.size()));
     auto nameObjGuard = PyObjectHolder(nameObj, false);
 
     auto args = PyTuple_Pack(2, nameObj, value);
@@ -303,7 +303,7 @@ void streamlink::Session::SetOption(std::string const& name, PyObject* value)
 
 void streamlink::Session::SetOptionString(std::string const& name, std::string const& value)
 {
-    auto valueObj = PyUnicode_FromStringAndSize(value.c_str(), static_cast<ssize_t>(value.size()));
+    auto valueObj = PyUnicode_FromStringAndSize(value.c_str(), static_cast<Py_ssize_t>(value.size()));
     auto valueObjGuard = PyObjectHolder(valueObj, false);
     SetOption(name, valueObj);
 }
