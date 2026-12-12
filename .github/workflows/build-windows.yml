@@ -132,10 +132,13 @@ jobs:
           # %ProgramData%\obs-studio).
           $pluginRoot = 'package/plugins/obs-streamlink'
           $dataRoot = "$pluginRoot/data"
-          New-Item -ItemType Directory -Force -Path $dataRoot, "$dataRoot/locale", "$dataRoot/ffmpeg" | Out-Null
+          New-Item -ItemType Directory -Force -Path $dataRoot, "$dataRoot/locale" | Out-Null
           Copy-Item 'build/Release/obs-streamlink.dll' "$pluginRoot/"
           Copy-Item -Recurse 'data/locale/*' "$dataRoot/locale/"
-          Copy-Item 'ffmpeg-deps/bin/av*.dll', 'ffmpeg-deps/bin/sw*.dll' "$dataRoot/ffmpeg/"
+          # OBS loads plugin DLLs with LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, and MSVC
+          # keeps the FFmpeg imports regular, so keep the FFmpeg 5.1 DLLs next
+          # to obs-streamlink.dll (not in data/ffmpeg).
+          Copy-Item 'ffmpeg-deps/bin/av*.dll', 'ffmpeg-deps/bin/sw*.dll' "$pluginRoot/"
 
           $pyVersion = (& python -c "import platform; print(platform.python_version())").Trim()
           $embedZip = "python-$pyVersion-embed-amd64.zip"
