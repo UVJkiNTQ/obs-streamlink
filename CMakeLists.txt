@@ -43,36 +43,19 @@ target_link_options(obs-streamlink PUBLIC
         "/NODEFAULTLIB:python312.lib"
         "/NODEFAULTLIB:python3.lib"
 
-        "/NODEFAULTLIB:avcodec.lib"
-        "/NODEFAULTLIB:avdevice.lib"
-        "/NODEFAULTLIB:avfilter.lib"
-        "/NODEFAULTLIB:avformat.lib"
-        "/NODEFAULTLIB:avutil.lib"
-        "/NODEFAULTLIB:swresample.lib"
-        "/NODEFAULTLIB:swscale.lib"
-
         "/DELAYLOAD:python312.dll"
-        "/DELAYLOAD:avcodec-59.dll"
-        "/DELAYLOAD:avdevice-59.dll"
-        "/DELAYLOAD:avfilter-8.dll"
-        "/DELAYLOAD:avformat-59.dll"
-        "/DELAYLOAD:avutil-57.dll"
-        "/DELAYLOAD:swresample-4.dll"
-        "/DELAYLOAD:swscale-6.dll"  
 )
 
 target_link_libraries(obs-streamlink PRIVATE
     "${LIBOBS_LIB}"
     "${W32_PTHREADS_LIB}"
     "${FFMPEG_LIBRARIES}"
+    "${Python3Gen}"
     delayimp)
-if (CMAKE_BUILD_TYPE STREQUAL "Debug")
-    target_link_libraries(obs-streamlink PRIVATE "${Python3Gen}")
-else()
-    target_link_libraries(obs-streamlink PRIVATE "${Python3Gen}")
-endif()
 
-add_custom_command(TARGET obs-streamlink POST_BUILD
-        # Copy to obs-studio dev environment for immediate testing
-        COMMAND powershell -Command "if ($<CONFIG:Debug> -eq 1 ) { robocopy ${PROJECT_SOURCE_DIR}/out/build/x64-Debug ${OBS_RUNDIR}/obs-plugins/64bit ${OBS_ARCH_NAME}; robocopy ${PROJECT_SOURCE_DIR}/data ${OBS_RUNDIR}/data/obs-plugins/obs-streamlink /E;}"
-)
+if(DEFINED OBS_RUNDIR AND DEFINED OBS_ARCH_NAME)
+    add_custom_command(TARGET obs-streamlink POST_BUILD
+            # Copy to obs-studio dev environment for immediate testing
+            COMMAND powershell -Command "if ($<CONFIG:Debug> -eq 1 ) { robocopy ${PROJECT_SOURCE_DIR}/out/build/x64-Debug ${OBS_RUNDIR}/obs-plugins/64bit ${OBS_ARCH_NAME}; robocopy ${PROJECT_SOURCE_DIR}/data ${OBS_RUNDIR}/data/obs-plugins/obs-streamlink /E;}"
+    )
+endif()

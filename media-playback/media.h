@@ -58,7 +58,11 @@ struct mp_media {
 	int speed;
 
 	unsigned char* read_buffer;
+	AVIOContext *avio;
 	enum AVPixelFormat scale_format;
+	enum AVPixelFormat scale_src_format;
+	int scale_width;
+	int scale_height;
 	struct SwsContext *swscale;
 	int scale_linesizes[4];
 	uint8_t *scale_pic[4];
@@ -89,6 +93,7 @@ struct mp_media {
 	uint64_t interrupt_poll_ts;
 
 	pthread_mutex_t mutex;
+	bool mutex_valid;
 	os_sem_t *sem;
 	bool stopping;
 	bool looping;

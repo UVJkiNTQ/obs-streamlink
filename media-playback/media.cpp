@@ -186,10 +186,13 @@ static int mp_media_next_packet(mp_media_t *media)
 		da_pop_back(media->packet_pool);
 	} else {
 		pkt = av_packet_alloc();
+		if (!pkt)
+			return AVERROR(ENOMEM);
 	}
 
 	int ret = av_read_frame(media->fmt, pkt);
 	if (ret < 0) {
+		mp_media_free_packet(media, pkt);
 		char errstr[AV_ERROR_MAX_STRING_SIZE];
 		if (ret != AVERROR_EOF && ret != AVERROR_EXIT)
 			blog(LOG_WARNING, "MP: av_read_frame failed: %s (%d)",
@@ -252,16 +255,22 @@ static inline int get_sws_range(enum AVColorRange r)
 
 static bool mp_media_init_scaling(mp_media_t *m)
 {
-	int space = get_sws_colorspace(m->v.decoder->colorspace);
-	int range = get_sws_range(m->v.decoder->color_range);
+	AVFrame *f = m->v.frame;
+	const enum AVPixelFormat src_format = static_cast<AVPixelFormat>(f->format);
+	const enum AVColorSpace cs = f->colorspace != AVCOL_SPC_UNSPECIFIED
+					     ? f->colorspace
+					     : m->v.decoder->colorspace;
+	const enum AVColorRange cr = f->color_range != AVCOL_RANGE_UNSPECIFIED
+					     ? f->color_range
+					     : m->v.decoder->color_range;
+	int space = get_sws_colorspace(cs);
+	int range = get_sws_range(cr);
 	const int *coeff = sws_getCoefficients(space);
 
-	m->swscale = sws_getCachedContext(NULL, m->v.decoder->width,
-					  m->v.decoder->height,
-					  m->v.decoder->pix_fmt,
-					  m->v.decoder->width,
-					  m->v.decoder->height, m->scale_format,
-					  SWS_POINT, NULL, NULL, NULL);
+	m->swscale = sws_getCachedContext(m->swscale, f->width, f->height,
+					  src_format, f->width, f->height,
+					  m->scale_format, SWS_POINT, NULL,
+					  NULL, NULL);
 	if (!m->swscale) {
 		blog(LOG_WARNING, "MP: Failed to initialize scaler");
 		return false;
@@ -270,9 +279,12 @@ static bool mp_media_init_scaling(mp_media_t *m)
 	sws_setColorspaceDetails(m->swscale, coeff, range, coeff, range, 0,
 				 FIXED_1_0, FIXED_1_0);
 
+	av_freep(&m->scale_pic[0]);
+	memset(m->scale_pic, 0, sizeof(m->scale_pic));
+	memset(m->scale_linesizes, 0, sizeof(m->scale_linesizes));
+
 	int ret = av_image_alloc(m->scale_pic, m->scale_linesizes,
-				 m->v.decoder->width, m->v.decoder->height,
-				 m->scale_format, 32);
+				 f->width, f->height, m->scale_format, 32);
 	if (ret < 0) {
 		blog(LOG_WARNING, "MP: Failed to create scale pic data");
 		return false;
@@ -307,12 +319,29 @@ static bool mp_media_prepare_frames(mp_media_t *m)
 			return false;
 	}
 
-	if (m->has_video && m->v.frame_ready && !m->swscale) {
-		m->scale_format = closest_format(static_cast<AVPixelFormat>(m->v.frame->format));
-		if (m->scale_format != m->v.frame->format) {
-			if (!mp_media_init_scaling(m)) {
-				return false;
+	if (m->has_video && m->v.frame_ready && m->v.frame->width > 0 &&
+	    m->v.frame->height > 0) {
+		const enum AVPixelFormat src_format =
+			static_cast<AVPixelFormat>(m->v.frame->format);
+		if (src_format != m->scale_src_format ||
+		    m->v.frame->width != m->scale_width ||
+		    m->v.frame->height != m->scale_height) {
+			m->scale_format = closest_format(src_format);
+			if (m->scale_format != src_format) {
+				if (!mp_media_init_scaling(m)) {
+					return false;
+				}
+			} else if (m->swscale) {
+				sws_freeContext(m->swscale);
+				m->swscale = NULL;
+				av_freep(&m->scale_pic[0]);
+				memset(m->scale_pic, 0, sizeof(m->scale_pic));
+				memset(m->scale_linesizes, 0,
+				       sizeof(m->scale_linesizes));
 			}
+			m->scale_src_format = src_format;
+			m->scale_width = m->v.frame->width;
+			m->scale_height = m->v.frame->height;
 		}
 	}
 
@@ -536,9 +565,6 @@ static void mp_media_calc_next_ns(mp_media_t *m)
 		delta = 0;
 		m->seek_next_ts = false;
 	} else {
-#ifdef _DEBUG
-		assert(delta >= 0);
-#endif
 		if (delta < 0)
 			delta = 0;
 		if (delta > 3000000000)
@@ -732,6 +758,11 @@ static bool init_avformat(mp_media_t *m)
 	}
 
 	m->fmt = avformat_alloc_context();
+	if (!m->fmt) {
+		av_dict_free(&opts);
+		blog(LOG_WARNING, "MP: Failed to allocate AVFormatContext");
+		return false;
+	}
 	if (m->buffering == 0) {
 		m->fmt->flags |= AVFMT_FLAG_NOBUFFER;
 	}
@@ -741,7 +772,18 @@ static bool init_avformat(mp_media_t *m)
 		m->fmt->interrupt_callback.opaque = m;
 	}
 
-	m->fmt->pb = avio_alloc_context(m->read_buffer, READ_BUFFER_SIZE, false, m->opaque, m->read_cb, nullptr, nullptr);
+	m->avio = avio_alloc_context(m->read_buffer, READ_BUFFER_SIZE, 0,
+				     m->opaque, m->read_cb, nullptr, nullptr);
+	if (!m->avio) {
+		av_dict_free(&opts);
+		avformat_free_context(m->fmt);
+		m->fmt = NULL;
+		blog(LOG_WARNING, "MP: Failed to allocate AVIOContext");
+		return false;
+	}
+	// Ownership of read_buffer has transferred to AVIOContext (which may reallocate it).
+	m->read_buffer = nullptr;
+	m->fmt->pb = m->avio;
 	m->fmt->flags |= (AVFMT_FLAG_CUSTOM_IO | AVFMT_FLAG_NOFILLIN);
 	int ret = avformat_open_input(&m->fmt, "", format,
 				      opts ? &opts : NULL);
@@ -762,7 +804,7 @@ static bool init_avformat(mp_media_t *m)
 
 	m->reconnecting = false;
 	m->has_video = mp_decode_init(m, AVMEDIA_TYPE_VIDEO, m->hw);
-	m->has_audio = mp_decode_init(m, AVMEDIA_TYPE_AUDIO, m->hw);
+	m->has_audio = mp_decode_init(m, AVMEDIA_TYPE_AUDIO, false);
 
 	if (m->has_video)
 		blog(LOG_INFO, "MP: video decoder '%s' (%s)",
@@ -900,6 +942,7 @@ static inline bool mp_media_init_internal(mp_media_t *m,
 		blog(LOG_WARNING, "MP: Failed to init mutex");
 		return false;
 	}
+	m->mutex_valid = true;
 	if (os_sem_init(&m->sem, 0) != 0) {
 		blog(LOG_WARNING, "MP: Failed to init semaphore");
 		return false;
@@ -936,7 +979,15 @@ bool mp_media_init(mp_media_t *media, const struct mp_media_info *info)
 	media->speed = info->speed;
 	media->is_local_file = info->is_local_file;
 	media->read_buffer = static_cast<unsigned char*>(av_malloc(READ_BUFFER_SIZE));
+	media->scale_format = AV_PIX_FMT_NONE;
+	media->scale_src_format = AV_PIX_FMT_NONE;
 	da_init(media->packet_pool);
+
+	if (!media->read_buffer) {
+		blog(LOG_WARNING, "MP: Failed to allocate read buffer");
+		mp_media_free(media);
+		return false;
+	}
 
 	if (!info->is_local_file || media->speed < 1 || media->speed > 200)
 		media->speed = 100;
@@ -980,7 +1031,6 @@ void mp_media_free(mp_media_t *media)
 	if (!media)
 		return;
 
-	mp_media_stop(media);
 	mp_kill_thread(media);
 	mp_decode_free(&media->v);
 	mp_decode_free(&media->a);
@@ -988,8 +1038,15 @@ void mp_media_free(mp_media_t *media)
 		av_packet_free(&media->packet_pool.array[i]);
 	da_free(media->packet_pool);
 	avformat_close_input(&media->fmt);
-	pthread_mutex_destroy(&media->mutex);
-	os_sem_destroy(media->sem);
+	if (media->avio) {
+		av_freep(&media->avio->buffer);
+		avio_context_free(&media->avio);
+	}
+	av_freep(&media->read_buffer);
+	if (media->mutex_valid)
+		pthread_mutex_destroy(&media->mutex);
+	if (media->sem)
+		os_sem_destroy(media->sem);
 	sws_freeContext(media->swscale);
 	av_freep(&media->scale_pic[0]);
 	bfree(media->path);

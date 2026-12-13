@@ -5,6 +5,15 @@
 #include <util/platform.h>
 #include <util/dstr.h>
 #include <nlohmann/json.hpp>
+
+#include <atomic>
+#include <cmath>
+#include <cstring>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <vector>
+
 #include "python-streamlink.h"
 #include "media-playback/media.h"
 
@@ -36,38 +45,37 @@ const char* STREAMLINK_CUSTOM_OPTIONS_TOOLTIP = "streamlink_custom_options_toolt
 const char* FFMPEG_CUSTOM_OPTIONS_TOOLTIP = "ffmpeg_custom_options_tooltip";
 
 struct streamlink_source {
+	std::mutex media_mutex;
+	std::mutex stream_mutex;
+
 	mp_media_t media{};
 	bool media_valid{};
-	bool destroy_media{};
+	std::atomic<bool> destroy_media{false};
 
-	SwsContext *sws_ctx{};
-	int sws_width{};
-	int sws_height{};
-	AVPixelFormat sws_format = AV_PIX_FMT_NONE;
-	uint8_t *sws_data{};
-	int sws_linesize{};
 	obs_source_t *source{};
 	obs_hotkey_id hotkey{};
 
-	char* live_room_url{};
-	char* definitions{};
-	std::vector<std::string>* available_definitions{};
+	std::string live_room_url;
+	std::string pending_url;
+	std::string definitions = "best";
+	std::vector<std::string> available_definitions;
 
 	char* ffmpeg_options{};
 	bool is_hw_decoding{};
-	bool is_setting_frame_open=false;
 
-	streamlink::Stream* stream{};
-	streamlink::Session* streamlink_session{};
+	std::shared_ptr<streamlink::Stream> stream;
+	std::unique_ptr<streamlink::Session> streamlink_session;
 };
 using streamlink_source_t = struct streamlink_source;
 
-void set_streamlink_custom_options(const char* custom_options_s, streamlink_source_t* s)
+static void set_streamlink_custom_options(const char* custom_options_s, streamlink_source_t* s)
 {
-	if (strlen(custom_options_s) == 0)
+	if (!custom_options_s || strlen(custom_options_s) == 0)
 		return;
 	using namespace nlohmann;
-	auto session = s->streamlink_session;
+	auto* session = s->streamlink_session.get();
+	if (!session)
+		return;
 	try
 	{
 		auto custom_options = json::parse(custom_options_s);
@@ -80,7 +88,7 @@ void set_streamlink_custom_options(const char* custom_options_s, streamlink_sour
 			if (value.is_boolean())
 				session->SetOptionBool(key, value.get<bool>());
 			else if (value.is_number_integer())
-				session->SetOptionInt(key, value.get<int>());
+				session->SetOptionInt(key, value.get<long long>());
 			else if (value.is_number())
 				session->SetOptionDouble(key, value.get<double>());
 			else if (value.is_string())
@@ -95,41 +103,42 @@ void set_streamlink_custom_options(const char* custom_options_s, streamlink_sour
 	}
 }
 
-bool update_streamlink_session(void* data, obs_data_t* settings) {
-    auto* s = static_cast<streamlink_source_t*>(data);
-
+static bool update_streamlink_session_locked(streamlink_source_t* s, obs_data_t* settings)
+{
 	const char* http_proxy_s = obs_data_get_string(settings, HTTP_PROXY);
 	const char* https_proxy_s = obs_data_get_string(settings, HTTPS_PROXY);
 	const long long ringbuffer_size = obs_data_get_int(settings, RING_BUFFER_SIZE);
 	const long long hls_live_edge = obs_data_get_int(settings, HLS_LIVE_EDGE);
 	const long long hls_segment_threads = obs_data_get_int(settings, HLS_SEGMENT_THREADS);
 	const char* custom_options_s = obs_data_get_string(settings, STREAMLINK_CUSTOM_OPTIONS);
-	//const char* streamlink_options_s = obs_data_get_string(settings, STREAMLINK_OPTIONS);
-	streamlink::ThreadGIL state = streamlink::ThreadGIL();
+
+	streamlink::ThreadGIL state;
 	try {
-        delete s->streamlink_session;
+		s->streamlink_session.reset();
+		auto session = std::make_unique<streamlink::Session>();
 
-		s->streamlink_session = new streamlink::Session();
-		auto session = s->streamlink_session;
-
-		if(strlen(http_proxy_s)>1)
+		if (http_proxy_s && strlen(http_proxy_s) > 1)
 			session->SetOptionString("http-proxy", http_proxy_s);
-		if (strlen(https_proxy_s) > 1)
+		if (https_proxy_s && strlen(https_proxy_s) > 1)
 			session->SetOptionString("https-proxy", https_proxy_s);
-		if(ringbuffer_size>0)
-			session->SetOptionInt("ringbuffer-size", static_cast<long long>(ringbuffer_size) * 1024 * 1024);
+		if (ringbuffer_size > 0)
+			session->SetOptionInt("ringbuffer-size", ringbuffer_size * 1024 * 1024);
 		session->SetOptionInt("hls-live-edge", hls_live_edge);
 		session->SetOptionInt("hls-segment-threads", hls_segment_threads);
 		session->SetOptionDouble("http-timeout", 5.0);
 		session->SetOptionString("ffmpeg-ffmpeg", "DISABLED");
+
+		s->streamlink_session = std::move(session);
 		set_streamlink_custom_options(custom_options_s, s);
 		return true;
 	}
 	catch (std::exception & ex) {
+		s->streamlink_session.reset();
 		FF_BLOG(LOG_WARNING, "Error initializing streamlink session: %s", ex.what());
 		return false;
 	}
 }
+
 static void streamlink_source_defaults(obs_data_t *settings)
 {
 	obs_data_set_default_string(settings, DEFINITIONS, "best");
@@ -139,29 +148,37 @@ static void streamlink_source_defaults(obs_data_t *settings)
 	obs_data_set_default_string(settings, STREAMLINK_CUSTOM_OPTIONS, "{}");
 }
 
-static void streamlink_source_start(struct streamlink_source* s);
-bool refresh_definitions(obs_properties_t* props,obs_property_t* prop,void* data) {
-    auto s = static_cast<streamlink_source_t*>(data);
+static bool refresh_definitions(obs_properties_t* props, obs_property_t* prop, void* data)
+{
+	UNUSED_PARAMETER(prop);
+	auto* s = static_cast<streamlink_source_t*>(data);
 
 	obs_data_t* settings = obs_source_get_settings(s->source);
-	const char* url = obs_data_get_string(settings, URL);
-	update_streamlink_session(s, settings);
+	const char* raw_url = obs_data_get_string(settings, URL);
+	const std::string url = raw_url ? raw_url : "";
+
+	std::lock_guard<std::mutex> lock(s->media_mutex);
+	const std::string fetch_url = !s->pending_url.empty() ? s->pending_url : url;
+	const bool session_ok = update_streamlink_session_locked(s, settings);
 	obs_data_release(settings);
-	auto state = streamlink::ThreadGIL();
+	if (!session_ok || !s->streamlink_session)
+		return false;
+
+	streamlink::ThreadGIL state;
 	try {
-		obs_property_t* list = obs_properties_get(props,DEFINITIONS);
+		obs_property_t* list = obs_properties_get(props, DEFINITIONS);
 		obs_property_list_clear(list);
-		s->available_definitions->clear();
-		auto streams = s->streamlink_session->GetStreamsFromUrl(url);
+		s->available_definitions.clear();
+		auto streams = s->streamlink_session->GetStreamsFromUrl(fetch_url);
 		for (auto& stream : streams) {
 			const char* definition = stream.first.c_str();
 			obs_property_list_add_string(list, definition, definition);
-			s->available_definitions->push_back(definition);
+			s->available_definitions.push_back(stream.first);
 		}
 		return true;
 	}
 	catch (std::exception & ex) {
-		FF_BLOG(LOG_WARNING, "Error fetching stream definitions for URL %s: %s", url, ex.what());
+		FF_BLOG(LOG_WARNING, "Error fetching stream definitions for URL %s: %s", fetch_url.c_str(), ex.what());
 		return false;
 	}
 }
@@ -170,56 +187,71 @@ static obs_properties_t *streamlink_source_getproperties(void *data)
 {
 	// ReSharper disable CppAssignedValueIsNeverUsed
 	// ReSharper disable CppJoinDeclarationAndAssignment
-    auto s = static_cast<streamlink_source_t*>(data);
-	UNUSED_PARAMETER(data);
+	auto* s = static_cast<streamlink_source_t*>(data);
 	obs_properties_t *props = obs_properties_create();
 	obs_properties_set_flags(props, OBS_PROPERTIES_DEFER_UPDATE);
-    obs_property_t* prop;
-    prop = obs_properties_add_text(props, URL, obs_module_text(URL), OBS_TEXT_DEFAULT);
+	obs_property_t* prop;
+	{
+		std::lock_guard<std::mutex> lock(s->media_mutex);
+		s->pending_url = s->live_room_url;
+	}
+	prop = obs_properties_add_text(props, URL, obs_module_text(URL), OBS_TEXT_DEFAULT);
+	obs_property_set_modified_callback2(prop, [](void* priv, obs_properties_t*, obs_property_t*, obs_data_t* data) -> bool {
+		auto* s = static_cast<streamlink_source_t*>(priv);
+		const char* draft_url = obs_data_get_string(data, URL);
+		std::lock_guard<std::mutex> lock(s->media_mutex);
+		s->pending_url = draft_url ? draft_url : "";
+		return false;
+	}, s);
 	prop = obs_properties_add_list(props, DEFINITIONS, obs_module_text(DEFINITIONS), OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_STRING);
 	obs_property_set_modified_callback2(prop, [](void* priv, obs_properties_t*, obs_property_t* prop, obs_data_t* data) -> bool {
-        auto s = static_cast<streamlink_source_t*>(priv);
-		auto propName = obs_property_name(prop);
-		auto shouldPropName = DEFINITIONS;
-		if (astrcmp_n(propName, shouldPropName, strlen(shouldPropName)) != 0) return false;
-		auto def = obs_data_get_string(data, shouldPropName);
-		if (s->definitions) bfree(s->definitions);
-		s->definitions = bstrdup(def);
-		return false; // TODO find out WHY?
+		auto* s = static_cast<streamlink_source_t*>(priv);
+		const char* propName = obs_property_name(prop);
+		if (!propName || strcmp(propName, DEFINITIONS) != 0)
+			return false;
+		const char* def = obs_data_get_string(data, DEFINITIONS);
+		if (def && *def) {
+			std::lock_guard<std::mutex> lock(s->media_mutex);
+			s->definitions = def;
+		}
+		return false;
 	}, s);
-	for (auto& def : *s->available_definitions)
-		obs_property_list_add_string(prop, def.c_str(), def.c_str());
-	prop = obs_properties_add_button2(props,REFRESH_DEFINITIONS, obs_module_text(REFRESH_DEFINITIONS), refresh_definitions, s);
+	{
+		std::lock_guard<std::mutex> lock(s->media_mutex);
+		for (const auto& def : s->available_definitions)
+			obs_property_list_add_string(prop, def.c_str(), def.c_str());
+	}
+	prop = obs_properties_add_button2(props, REFRESH_DEFINITIONS, obs_module_text(REFRESH_DEFINITIONS), refresh_definitions, s);
 #ifndef __APPLE__
 	obs_properties_add_bool(props, HW_DECODE,
 				obs_module_text(HW_DECODE));
 #endif
 	obs_property_t* is_advanced_settings_show = obs_properties_add_bool(props, IS_ADVANCED_SETTINGS_SHOW, obs_module_text(IS_ADVANCED_SETTINGS_SHOW));
-	obs_property_set_modified_callback(is_advanced_settings_show, [](obs_properties_t* props, obs_property_t* prop, obs_data_t* settings)->bool{
+	obs_property_set_modified_callback(is_advanced_settings_show, [](obs_properties_t* props, obs_property_t* prop, obs_data_t* settings) -> bool {
 		UNUSED_PARAMETER(prop);
 		bool show = obs_data_get_bool(settings, IS_ADVANCED_SETTINGS_SHOW);
 		obs_property_t* advanced_settings = obs_properties_get(props, ADVANCED_SETTINGS);
 		obs_property_set_visible(advanced_settings, show);
 		return true;
-		});
+	});
 	obs_properties_t* advanced_settings = obs_properties_create();
 	prop = obs_properties_add_text(advanced_settings, HTTP_PROXY, obs_module_text(HTTP_PROXY), OBS_TEXT_DEFAULT);
-    prop = obs_properties_add_text(advanced_settings, HTTPS_PROXY, obs_module_text(HTTPS_PROXY), OBS_TEXT_DEFAULT);
-    prop = obs_properties_add_int(advanced_settings, RING_BUFFER_SIZE, obs_module_text(RING_BUFFER_SIZE), 0, 256, 1);
+	prop = obs_properties_add_text(advanced_settings, HTTPS_PROXY, obs_module_text(HTTPS_PROXY), OBS_TEXT_DEFAULT);
+	prop = obs_properties_add_int(advanced_settings, RING_BUFFER_SIZE, obs_module_text(RING_BUFFER_SIZE), 0, 256, 1);
 	prop = obs_properties_add_int(advanced_settings, HLS_LIVE_EDGE, obs_module_text(HLS_LIVE_EDGE), 1, 20, 1);
 	prop = obs_properties_add_int(advanced_settings, HLS_SEGMENT_THREADS, obs_module_text(HLS_SEGMENT_THREADS), 1, 10, 1);
 
 	prop = obs_properties_add_text(advanced_settings, STREAMLINK_CUSTOM_OPTIONS, obs_module_text(STREAMLINK_CUSTOM_OPTIONS), OBS_TEXT_MULTILINE);
 	obs_property_set_long_description(prop, obs_module_text(STREAMLINK_CUSTOM_OPTIONS_TOOLTIP));
 
-	// Removed since this is rather impratical, this only applies to "input" parameters of the "playback" FFmpeg.
+	// Removed since this is rather impractical, this only applies to "input" parameters of the "playback" FFmpeg.
 	// Therefore it can't affect the "demux-remuxing" FFmpeg used by the Streamlink. Only the decoding and playback one.
 	// Filters placed here is useless.
 	// Introducing this options will only cause confusion.
 	//prop = obs_properties_add_text(advanced_settings, FFMPEG_CUSTOM_OPTIONS, obs_module_text(FFMPEG_CUSTOM_OPTIONS), OBS_TEXT_MULTILINE);
 	//obs_property_set_long_description(prop, obs_module_text(FFMPEG_CUSTOM_OPTIONS_TOOLTIP));
-	
-	obs_properties_add_group(props, ADVANCED_SETTINGS, obs_module_text(ADVANCED_SETTINGS),OBS_GROUP_NORMAL,advanced_settings);
+
+	obs_properties_add_group(props, ADVANCED_SETTINGS, obs_module_text(ADVANCED_SETTINGS), OBS_GROUP_NORMAL, advanced_settings);
 
 	return props;
 	// ReSharper restore CppAssignedValueIsNeverUsed
@@ -246,71 +278,114 @@ static void seek_frame(void* opaque, struct obs_source_frame* f)
 
 static void get_audio(void *opaque, struct obs_source_audio *a)
 {
-    auto s = static_cast<streamlink_source_t*>(opaque);
+	auto* s = static_cast<streamlink_source_t*>(opaque);
 	obs_source_output_audio(s->source, a);
 }
 
 static void media_stopped(void *opaque)
 {
-    auto s = static_cast<streamlink_source_t*>(opaque);
-	{
-		obs_source_output_video(s->source, NULL);
-		if (s->media_valid)
-			s->destroy_media = true;
-	}
+	auto* s = static_cast<streamlink_source_t*>(opaque);
+	obs_source_output_video(s->source, NULL);
+	s->destroy_media.store(true, std::memory_order_release);
 }
 
-static int read_packet(void* opaque, uint8_t* buf, int buf_size) {
-    auto c = static_cast<streamlink_source_t*>(opaque);
-	streamlink::ThreadGIL state = streamlink::ThreadGIL();
+static int read_packet(void* opaque, uint8_t* buf, int buf_size)
+{
+	auto* c = static_cast<streamlink_source_t*>(opaque);
+	std::shared_ptr<streamlink::Stream> stream;
+	std::string url;
+	{
+		std::lock_guard<std::mutex> lock(c->stream_mutex);
+		stream = c->stream;
+		url = c->live_room_url;
+	}
+	if (!stream)
+		return AVERROR_EOF;
+
+	streamlink::ThreadGIL state;
 	try {
-		return c->stream->Read(buf, buf_size); // Impossible to read > 4G at one packet..
+		return stream->Read(buf, buf_size);
+	}
+	catch (const streamlink::stream_ended&) {
+		return AVERROR_EOF;
 	}
 	catch (std::exception & ex) {
-		FF_LOG(LOG_WARNING, "Failed read from video stream for livestream %s! %s", c->live_room_url, ex.what());
-		return -1;
+		FF_LOG(LOG_WARNING, "Failed read from video stream for livestream %s! %s", url.c_str(), ex.what());
+		return AVERROR_EOF;
 	}
 }
 
-int streamlink_open(streamlink_source_t* c) {
-	auto state = streamlink::ThreadGIL();
+static void streamlink_close_stream(streamlink_source_t* c)
+{
+	std::shared_ptr<streamlink::Stream> stream;
+	{
+		std::lock_guard<std::mutex> lock(c->stream_mutex);
+		stream = std::move(c->stream);
+	}
+	if (!stream)
+		return;
+
+	streamlink::ThreadGIL state;
+	try {
+		stream->Close();
+	}
+	catch (std::exception & ex) {
+		FF_LOG(LOG_WARNING, "Error closing streamlink stream: %s", ex.what());
+	}
+}
+
+static void streamlink_stop_media_locked(streamlink_source_t* s)
+{
+	// Close the Python stream first so any blocking read_packet() call unblocks
+	// immediately, while read_packet() retains its own shared_ptr reference
+	// until it returns. Then join mp_media_thread via mp_media_free().
+	streamlink_close_stream(s);
+	if (s->media_valid) {
+		mp_media_free(&s->media);
+		s->media_valid = false;
+	}
+	s->destroy_media.store(false, std::memory_order_release);
+}
+
+static int streamlink_open_locked(streamlink_source_t* c)
+{
+	if (!c->streamlink_session) {
+		FF_LOG(LOG_WARNING, "Cannot open stream for URL %s: Streamlink session is not initialized", c->live_room_url.c_str());
+		return -1;
+	}
+
+	streamlink_close_stream(c);
+
+	streamlink::ThreadGIL state;
 	try {
 		auto streams = c->streamlink_session->GetStreamsFromUrl(c->live_room_url);
-        delete c->stream;
 		auto pref = streams.find(c->definitions);
 		if (pref == streams.end())
 			pref = streams.find("best");
 		if (pref == streams.end())
 			pref = streams.begin();
 		if (pref == streams.end()) {
-			FF_LOG(LOG_WARNING, "No streams found for live url %s", c->live_room_url);
+			FF_LOG(LOG_WARNING, "No streams found for live url %s", c->live_room_url.c_str());
 			return -1;
 		}
 		FF_LOG(LOG_INFO, "Selected stream definition '%s'", pref->first.c_str());
-		auto udly = pref->second.Open();
-		c->stream = new streamlink::Stream(udly);
-	}catch (std::exception & ex) {
-		FF_LOG(LOG_WARNING, "Failed to open streamlink stream for URL %s! %s", c->live_room_url, ex.what());
+		std::shared_ptr<streamlink::Stream> opened(pref->second.Open());
+		{
+			std::lock_guard<std::mutex> lock(c->stream_mutex);
+			c->stream = std::move(opened);
+		}
+	}
+	catch (std::exception & ex) {
+		FF_LOG(LOG_WARNING, "Failed to open streamlink stream for URL %s! %s", c->live_room_url.c_str(), ex.what());
 		return -1;
 	}
 	return 0;
 }
 
-void streamlink_close(void* opaque) {
-	// TODO error caching
-    auto c = static_cast<streamlink_source_t*>(opaque);
-	streamlink::ThreadGIL state = streamlink::ThreadGIL();
-	if (c->stream) {
-		c->stream->Close();
-		delete c->stream;
-		c->stream = nullptr;
-	}
-}
-
-static void streamlink_source_open(struct streamlink_source *s)
+static void streamlink_source_open_locked(streamlink_source_t *s)
 {
-	if (s->live_room_url && *s->live_room_url) {
-        mp_media_info info = {
+	if (!s->live_room_url.empty()) {
+		mp_media_info info = {
 			s,
 			get_frame,
 			preload_frame,
@@ -318,7 +393,7 @@ static void streamlink_source_open(struct streamlink_source *s)
 			get_audio,
 			media_stopped,
 			read_packet,
-			s->live_room_url,
+			s->live_room_url.c_str(),
 			nullptr,
 			s->ffmpeg_options,
 			0,
@@ -327,11 +402,25 @@ static void streamlink_source_open(struct streamlink_source *s)
 			false,
 			s->is_hw_decoding,
 			false,
-		    false
+			false
 		};
-		if (streamlink_open(s) == 0)
+		if (streamlink_open_locked(s) == 0) {
 			s->media_valid = mp_media_init(&s->media, &info);
-		else s->media_valid = false; // streamlink FAILED
+			if (!s->media_valid)
+				streamlink_close_stream(s);
+		} else {
+			s->media_valid = false; // streamlink FAILED
+		}
+	}
+}
+
+static void streamlink_source_start_locked(streamlink_source_t *s)
+{
+	if (!s->media_valid)
+		streamlink_source_open_locked(s);
+
+	if (s->media_valid) {
+		mp_media_play(&s->media, false, false);
 	}
 }
 
@@ -339,55 +428,33 @@ static void streamlink_source_tick(void *data, float seconds)
 {
 	UNUSED_PARAMETER(seconds);
 
-    auto s = static_cast<streamlink_source_t*>(data);
-	if (s->destroy_media) {
-		if (s->media_valid) {
-			mp_media_free(&s->media);
-			streamlink_close(s);
-			s->media_valid = false;
-		}
-		s->destroy_media = false;
-	}
-}
-
-static void streamlink_source_start(struct streamlink_source *s)
-{
-	if (!s->media_valid)
-		streamlink_source_open(s);
-
-	if (s->media_valid) {
-		mp_media_play(&s->media, false, false);
+	auto* s = static_cast<streamlink_source_t*>(data);
+	if (s->destroy_media.exchange(false, std::memory_order_acq_rel)) {
+		std::lock_guard<std::mutex> lock(s->media_mutex);
+		streamlink_stop_media_locked(s);
 	}
 }
 
 static void streamlink_source_update(void *data, obs_data_t *settings)
 {
-    auto s = static_cast<streamlink_source_t*>(data);
+	auto* s = static_cast<streamlink_source_t*>(data);
+	std::lock_guard<std::mutex> lock(s->media_mutex);
 
-	update_streamlink_session(s, settings);
+	update_streamlink_session_locked(s, settings);
 
-    if (s->live_room_url)
-		bfree(s->live_room_url);
 	const char* live_room_url = obs_data_get_string(settings, URL);
-	s->live_room_url = live_room_url ? bstrdup(live_room_url) : NULL;
-	
+	const char* definitions = obs_data_get_string(settings, DEFINITIONS);
+	{
+		std::lock_guard<std::mutex> stream_lock(s->stream_mutex);
+		s->live_room_url = live_room_url ? live_room_url : "";
+	}
+	s->definitions = (definitions && *definitions) ? definitions : "best";
 	s->is_hw_decoding = obs_data_get_bool(settings, HW_DECODE);
 
-	// Removed due to confusion, see `streamlink_source_getproperties`.
-	//if (s->ffmpeg_options)
-	//	bfree(s->ffmpeg_options);
-	//const char* ffmpeg_options = obs_data_get_string(settings, FFMPEG_CUSTOM_OPTIONS);
-	//s->ffmpeg_options = ffmpeg_options ? bstrdup(ffmpeg_options) : NULL;
+	streamlink_stop_media_locked(s);
 
-	if (s->media_valid) {
-		mp_media_free(&s->media);
-		streamlink_close(s);
-		s->media_valid = false;
-	}
-	bool active = obs_source_active(s->source);
-
-	if (active)
-		streamlink_source_start(s);
+	if (obs_source_showing(s->source))
+		streamlink_source_start_locked(s);
 }
 
 static const char *streamlink_source_getname(void *unused)
@@ -396,16 +463,20 @@ static const char *streamlink_source_getname(void *unused)
 	return obs_module_text("StreamlinkSource");
 }
 
+static void streamlink_source_restart(void* data);
+
 static void restart_hotkey(void *data, obs_hotkey_id id, obs_hotkey_t *hotkey,
 			   bool pressed)
 {
 	UNUSED_PARAMETER(id);
 	UNUSED_PARAMETER(hotkey);
-	UNUSED_PARAMETER(pressed);
 
-    auto s = static_cast<streamlink_source_t*>(data);
-	if (obs_source_active(s->source))
-		streamlink_source_start(s);
+	if (!pressed)
+		return;
+
+	auto* s = static_cast<streamlink_source_t*>(data);
+	if (obs_source_showing(s->source))
+		streamlink_source_restart(s);
 }
 
 static void restart_proc(void *data, calldata_t *cd)
@@ -416,20 +487,25 @@ static void restart_proc(void *data, calldata_t *cd)
 
 static void get_duration(void *data, calldata_t *cd)
 {
-    auto s = static_cast<streamlink_source_t*>(data);
+	auto* s = static_cast<streamlink_source_t*>(data);
 	int64_t dur = 0;
-	if (s->media.fmt)
-		dur = s->media.fmt->duration;
+	{
+		std::lock_guard<std::mutex> lock(s->media_mutex);
+		if (s->media_valid && s->media.fmt &&
+		    s->media.fmt->duration != AV_NOPTS_VALUE)
+			dur = s->media.fmt->duration;
+	}
 
 	calldata_set_int(cd, "duration", dur * 1000);
 }
 
 static void get_nb_frames(void *data, calldata_t *cd)
 {
-    auto s = static_cast<streamlink_source_t*>(data);
+	auto* s = static_cast<streamlink_source_t*>(data);
 	int64_t frames = 0;
 
-	if (!s->media.fmt) {
+	std::lock_guard<std::mutex> lock(s->media_mutex);
+	if (!s->media_valid || !s->media.fmt) {
 		calldata_set_int(cd, "num_frames", frames);
 		return;
 	}
@@ -448,11 +524,13 @@ static void get_nb_frames(void *data, calldata_t *cd)
 
 	if (stream->nb_frames > 0) {
 		frames = stream->nb_frames;
-	} else {
+	} else if (s->media.fmt->duration != AV_NOPTS_VALUE &&
+		   stream->avg_frame_rate.den > 0) {
 		FF_BLOG(LOG_DEBUG, "nb_frames not set, estimating using frame "
 				   "rate and duration");
 		const AVRational avg_frame_rate = stream->avg_frame_rate;
-		frames = static_cast<int64_t>(ceil(static_cast<double>(s->media.fmt->duration) /
+		frames = static_cast<int64_t>(ceil(
+			static_cast<double>(s->media.fmt->duration) /
 			static_cast<double>(AV_TIME_BASE) *
 			static_cast<double>(avg_frame_rate.num) /
 			static_cast<double>(avg_frame_rate.den)));
@@ -461,18 +539,25 @@ static void get_nb_frames(void *data, calldata_t *cd)
 	calldata_set_int(cd, "num_frames", frames);
 }
 
-static void streamlink_source_destroy(void* data);
-
 static void *streamlink_source_create(obs_data_t *settings, obs_source_t *source)
 {
-    auto s = static_cast<streamlink_source_t*>(bzalloc(sizeof(struct streamlink_source)));
+	auto* s = new streamlink_source();
 	s->source = source;
-	s->available_definitions = new std::vector<std::string>;
+
+	if (!update_streamlink_session_locked(s, settings)) {
+		delete s;
+		return nullptr;
+	}
+
+	const char* live_room_url = obs_data_get_string(settings, URL);
+	const char* definitions = obs_data_get_string(settings, DEFINITIONS);
+	s->live_room_url = live_room_url ? live_room_url : "";
+	s->definitions = (definitions && *definitions) ? definitions : "best";
+	s->is_hw_decoding = obs_data_get_bool(settings, HW_DECODE);
 
 	s->hotkey = obs_hotkey_register_source(source, "MediaSource.Restart",
 					       obs_module_text("RestartMedia"),
 					       restart_hotkey, s);
-	s->definitions = bstrdup("best");
 
 	proc_handler_t *ph = obs_source_get_proc_handler(source);
 	proc_handler_add(ph, "void restart()", restart_proc, s);
@@ -481,89 +566,77 @@ static void *streamlink_source_create(obs_data_t *settings, obs_source_t *source
 	proc_handler_add(ph, "void get_nb_frames(out int num_frames)",
 			 get_nb_frames, s);
 
-	if (!update_streamlink_session(s, settings)) {
-		streamlink_source_destroy(s);
-		return nullptr;
+	if (obs_source_showing(s->source)) {
+		std::lock_guard<std::mutex> lock(s->media_mutex);
+		streamlink_source_start_locked(s);
 	}
-	streamlink_source_update(s, settings);
 	return s;
 }
 
 static void streamlink_source_destroy(void *data)
 {
-    auto s = static_cast<streamlink_source_t*>(data);
+	auto* s = static_cast<streamlink_source_t*>(data);
+	if (!s)
+		return;
 
 	if (s->hotkey)
 		obs_hotkey_unregister(s->hotkey);
-	if (s->media_valid)
-		mp_media_free(&s->media);
 
-	if (s->sws_ctx != NULL)
-		sws_freeContext(s->sws_ctx);
-	streamlink_close(s);
-	bfree(s->sws_data);
-	bfree(s->live_room_url);
-	bfree(s->definitions);
-	delete s->available_definitions;
-	delete s->streamlink_session;
-	bfree(s);
+	{
+		std::lock_guard<std::mutex> lock(s->media_mutex);
+		streamlink_stop_media_locked(s);
+		s->streamlink_session.reset();
+	}
+
+	bfree(s->ffmpeg_options);
+	delete s;
 }
 
 static void streamlink_source_show(void *data)
 {
-    auto s = static_cast<streamlink_source_t*>(data);
-	// hide() stops the media and closes the underlying stream, but keeps
-	// media_valid set. Reopen everything if the stream was closed.
-	if (s->media_valid && s->stream == nullptr) {
-		mp_media_free(&s->media);
-		s->media_valid = false;
-	}
-	streamlink_source_start(s);
+	auto* s = static_cast<streamlink_source_t*>(data);
+	std::lock_guard<std::mutex> lock(s->media_mutex);
+	streamlink_source_start_locked(s);
 }
 
 static void streamlink_source_hide(void *data)
 {
-    auto s = static_cast<streamlink_source_t*>(data);
-
-	if (s->media_valid)
-		mp_media_stop(&s->media);
+	auto* s = static_cast<streamlink_source_t*>(data);
+	{
+		std::lock_guard<std::mutex> lock(s->media_mutex);
+		streamlink_stop_media_locked(s);
+	}
 	obs_source_output_video(s->source, NULL);
-	streamlink_close(s);
 }
 
 static void streamlink_source_restart(void* data)
 {
-	streamlink_source_hide(data);
-	streamlink_source_show(data);
+	auto* s = static_cast<streamlink_source_t*>(data);
+	{
+		std::lock_guard<std::mutex> lock(s->media_mutex);
+		streamlink_stop_media_locked(s);
+		obs_source_output_video(s->source, NULL);
+		streamlink_source_start_locked(s);
+	}
 }
 
 extern "C" obs_source_info streamlink_source_info = {
-	"streamlink_source",                                  // id
-	OBS_SOURCE_TYPE_INPUT,                                // type
-	OBS_SOURCE_ASYNC_VIDEO                                // output_flags
-    | OBS_SOURCE_AUDIO
-    | OBS_SOURCE_DO_NOT_DUPLICATE
-    | OBS_SOURCE_CONTROLLABLE_MEDIA,
-	streamlink_source_getname,                            // get_name
-	streamlink_source_create,                             // create
-	streamlink_source_destroy,                            // destroy
-	nullptr, nullptr,                                     // get_width, get_height
-	streamlink_source_defaults,                           // get_defaults
-	streamlink_source_getproperties,                      // get_properties
-	streamlink_source_update,                             // update
-	nullptr, nullptr,                                     // activate, deactivate: Not called when shown in preview
-	streamlink_source_show, streamlink_source_hide,       // show, hide
-	streamlink_source_tick,                               // video_tick
-	nullptr,                                              // video_render
-	nullptr, nullptr,                                     // filter_video, filter_audio
-	nullptr,                                              // enum_active_sources
-	nullptr, nullptr,                                     // save, load
-	nullptr, nullptr, nullptr, nullptr,                   // mouse_move, mouse_wheel, focus, key_click
-	nullptr, nullptr, nullptr, nullptr, nullptr,
-    nullptr, nullptr, nullptr, nullptr, nullptr,nullptr,
-	OBS_ICON_TYPE_MEDIA,                                  // icon_type
-	nullptr,                                              // media_play_pause
-    streamlink_source_restart,                            // media_restart
-	streamlink_source_hide                                // stop
-	// other initializer omitted
-};  // NOLINT(clang-diagnostic-missing-field-initializers)
+	.id = "streamlink_source",
+	.type = OBS_SOURCE_TYPE_INPUT,
+	.output_flags = OBS_SOURCE_ASYNC_VIDEO
+		| OBS_SOURCE_AUDIO
+		| OBS_SOURCE_DO_NOT_DUPLICATE
+		| OBS_SOURCE_CONTROLLABLE_MEDIA,
+	.get_name = streamlink_source_getname,
+	.create = streamlink_source_create,
+	.destroy = streamlink_source_destroy,
+	.get_defaults = streamlink_source_defaults,
+	.get_properties = streamlink_source_getproperties,
+	.update = streamlink_source_update,
+	.show = streamlink_source_show,
+	.hide = streamlink_source_hide,
+	.video_tick = streamlink_source_tick,
+	.icon_type = OBS_ICON_TYPE_MEDIA,
+	.media_restart = streamlink_source_restart,
+	.media_stop = streamlink_source_hide,
+};

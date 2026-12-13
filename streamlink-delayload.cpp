@@ -4,6 +4,7 @@
 
 #include <filesystem>
 #include <string_view>
+#include <system_error>
 
 FARPROC WINAPI obs_streamlink_delay_load(unsigned dliNotify, PDelayLoadInfo pdli);
 ExternC const PfnDliHook __pfnDliNotifyHook2 = obs_streamlink_delay_load;
@@ -23,20 +24,12 @@ FARPROC LoadFromDirectory(const std::filesystem::path& path)
 
 FARPROC WINAPI obs_streamlink_delay_load(unsigned dliNotify, PDelayLoadInfo pdli)
 {
-    if (dliNotify == dliNotePreLoadLibrary)
+    if (dliNotify == dliNotePreLoadLibrary && pdli && pdli->szDll)
     {
-        std::filesystem::path pathFFmpeg = obs_streamlink_data_path / "ffmpeg" / pdli->szDll;
-        std::filesystem::path pathPython =
+        std::error_code ec;
+        const std::filesystem::path pathPython =
             obs_streamlink_data_path / std::filesystem::path(obs_streamlink_python_ver) / pdli->szDll;
-        if (std::filesystem::exists(pathFFmpeg))
-        {
-            // Prefer a copy already available to the process (e.g. in OBS's bin).
-            auto directLoad = LoadLibraryA(pdli->szDll);
-            if (!directLoad)
-                return LoadFromDirectory(pathFFmpeg);
-            return reinterpret_cast<FARPROC>(directLoad);
-        }
-        if (std::filesystem::exists(pathPython))
+        if (std::filesystem::exists(pathPython, ec) && !ec)
             return LoadFromDirectory(pathPython);
     }
 

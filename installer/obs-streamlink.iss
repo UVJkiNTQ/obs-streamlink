@@ -34,6 +34,7 @@ WizardStyle=modern
 OutputDir=..\dist
 OutputBaseFilename=obs-streamlink-installer
 UninstallDisplayName={#MyAppName}
+UninstallFilesDir={code:GetPluginDir}
 
 [Files]
 Source: "..\package\plugins\obs-streamlink\*"; DestDir: "{code:GetPluginDir}"; Flags: ignoreversion recursesubdirs createallsubdirs
@@ -84,8 +85,12 @@ begin
   DetectedOBSDir := '';
 
   { Installed OBS (64-bit registry view because of ArchitecturesInstallIn64BitMode). }
+  { Official OBS NSIS installer writes the install path to the (Default) value ''. }
+  if RegQueryStringValue(HKLM, 'SOFTWARE\OBS Studio', '', S) and TryDir(S) then exit;
   if RegQueryStringValue(HKLM, 'SOFTWARE\OBS Studio', 'InstallLocation', S) and TryDir(S) then exit;
+  if RegQueryStringValue(HKLM, 'SOFTWARE\WOW6432Node\OBS Studio', '', S) and TryDir(S) then exit;
   if RegQueryStringValue(HKLM, 'SOFTWARE\WOW6432Node\OBS Studio', 'InstallLocation', S) and TryDir(S) then exit;
+  if RegQueryStringValue(HKCU, 'SOFTWARE\OBS Studio', '', S) and TryDir(S) then exit;
   if RegQueryStringValue(HKCU, 'SOFTWARE\OBS Studio', 'InstallLocation', S) and TryDir(S) then exit;
 
   { Common install locations, including portable folders. }

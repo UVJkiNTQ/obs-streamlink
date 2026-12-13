@@ -267,6 +267,11 @@ bool mp_decode_init(mp_media_t *m, enum AVMediaType type, bool hw)
 
 	d->orig_pkt = av_packet_alloc();
 	d->pkt = av_packet_alloc();
+	if (!d->orig_pkt || !d->pkt) {
+		blog(LOG_WARNING, "MP: Failed to allocate %s packet",
+		     av_get_media_type_string(type));
+		return false;
+	}
 
 	return true;
 }
@@ -355,11 +360,11 @@ static int decode_packet(struct mp_decode *d, int *got_frame)
 	}
 
 	if (ret != 0) {
-		ret = avcodec_send_packet(d->decoder, d->pkt);
-		if (ret != 0 && ret != AVERROR(EAGAIN)) {
-			if (ret == AVERROR_EOF)
-				ret = 0;
-			return ret;
+		const int send_ret = avcodec_send_packet(d->decoder, d->pkt);
+		if (send_ret != 0 && send_ret != AVERROR(EAGAIN)) {
+			if (send_ret == AVERROR_EOF)
+				return 0;
+			return send_ret;
 		}
 
 		ret = avcodec_receive_frame(d->decoder, d->in_frame);
@@ -370,7 +375,7 @@ static int decode_packet(struct mp_decode *d, int *got_frame)
 		}
 
 		*got_frame = (ret == 0);
-		ret = d->pkt->size;
+		ret = (send_ret == 0) ? d->pkt->size : 0;
 	} else {
 		ret = 0;
 		*got_frame = 1;
@@ -389,8 +394,14 @@ static int decode_packet(struct mp_decode *d, int *got_frame)
 		if (err == 0)
 			err = av_frame_copy_props(d->sw_frame, d->hw_frame);
 		if (err) {
-			ret = 0;
-			*got_frame = false;
+			char errstr[AV_ERROR_MAX_STRING_SIZE];
+			blog(LOG_WARNING,
+			     "MP: Failed to transfer HW video frame: %s (%d)",
+			     av_make_error_string(errstr,
+						  AV_ERROR_MAX_STRING_SIZE, err),
+			     err);
+			*got_frame = 0;
+			return err < 0 ? err : -1;
 		}
 	}
 #endif

@@ -20,6 +20,8 @@
 #include <string>
 #include <functional>
 #include <map>
+#include <memory>
+#include <stdexcept>
 namespace streamlink {
     extern bool loaded;
     extern bool loadingFailed;
@@ -36,10 +38,10 @@ namespace streamlink {
         ThreadGIL();
         ~ThreadGIL();
 
-        ThreadGIL(ThreadGIL& another) = delete;
-        ThreadGIL(ThreadGIL&& another) = default;
-        ThreadGIL& operator=(ThreadGIL& another) = delete;
-        ThreadGIL& operator=(ThreadGIL&& another) = default;
+        ThreadGIL(const ThreadGIL&) = delete;
+        ThreadGIL(ThreadGIL&&) = delete;
+        ThreadGIL& operator=(const ThreadGIL&) = delete;
+        ThreadGIL& operator=(ThreadGIL&&) = delete;
     };
 
     std::string PyStringToString(PyObject* pyStr);
@@ -57,38 +59,48 @@ namespace streamlink {
         PyObjectHolder() : PyObjectHolder(nullptr, false) {}
         PyObjectHolder(PyObject* underlying, bool inc = true);
         virtual ~PyObjectHolder();
-        PyObjectHolder(PyObjectHolder&& another)noexcept;
+        PyObjectHolder(const PyObjectHolder&) = delete;
+        PyObjectHolder& operator=(const PyObjectHolder&) = delete;
+        PyObjectHolder(PyObjectHolder&& another) noexcept;
 
         PyObjectHolder& operator=(PyObjectHolder&& another) noexcept;
     };
-    class not_loaded : public std::exception {};
-    class call_failure : public std::exception
+    class not_loaded : public std::runtime_error
     {
     public:
-
-        call_failure() = default;
+        not_loaded() : std::runtime_error("Streamlink Python runtime is not loaded") {}
+    };
+    class call_failure : public std::runtime_error
+    {
+    public:
+        call_failure() : std::runtime_error("") {}
 
         explicit call_failure(char const* message)
-            : exception(message)
+            : std::runtime_error(message ? message : "")
         { }
 
-        call_failure(char const* message, int i)
-            : exception(message, i)
-        { }
-
-        explicit call_failure(exception const& other)
-            : exception(other)
+        explicit call_failure(std::string const& message)
+            : std::runtime_error(message)
         { }
     };
-    class invalid_underlying_object : public std::exception {};
-    class stream_ended : public std::exception {};
+    class invalid_underlying_object : public std::runtime_error
+    {
+    public:
+        invalid_underlying_object() : std::runtime_error("Invalid underlying Python object") {}
+    };
+    class stream_ended : public std::runtime_error
+    {
+    public:
+        stream_ended() : std::runtime_error("Stream ended") {}
+    };
 
     class Stream : public PyObjectHolder
     {
     public:
-        Stream(PyObject* u);
+        explicit Stream(PyObject* u, bool inc = false);
 
-        Stream(Stream&) = delete;
+        Stream(const Stream&) = delete;
+        Stream& operator=(const Stream&) = delete;
         Stream(Stream&& another) noexcept;
 
         int Read(unsigned char* buf, const int len);
@@ -103,7 +115,7 @@ namespace streamlink {
         StreamInfo(std::string name, PyObject* u);
         StreamInfo(StreamInfo&& another) noexcept;
 
-        PyObject* Open();
+        std::unique_ptr<Stream> Open();
     };
 
     class Session : public PyObjectHolder {
