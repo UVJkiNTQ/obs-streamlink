@@ -1,93 +1,97 @@
-[中文](https://github.com/dd-center/obs-streamlink/blob/master/README_zh.md)
-
-<p align="center"><h1>About the OBS 28 port and cross-platform support</h1></p>
-
-The support for OBS 28 has been done. The plugin now targets OBS 33, and the embedded runtime has been updated to **Python 3.12 + Streamlink 8.x** (Streamlink 8 requires Python >= 3.10). You're extremely welcomed to post your feedbacks!
-
-For the macOS support, since I don't own a mac, currently I can't provide support for it (notably, some nasty delayed dynamic loading is required, so it's more thing to do than just compile a binary using CMake).
+[中文](https://github.com/UVJkiNTQ/obs-streamlink/blob/master/README_zh.md)
 
 <div align="center">
-  <h1><a href="https://github.com/dd-center/obs-streamlink/" target="_blank">OBS-StreamLink</a></h1>
+  <h1><a href="https://github.com/UVJkiNTQ/obs-streamlink/" target="_blank">OBS-StreamLink (OBS 33 Fork)</a></h1>
 
 ![Language](https://img.shields.io/badge/language-c++-orange?style=flat-square)
 ![Build](https://img.shields.io/badge/build%20with-cmake-red?style=flat-square&logo=cmake)
-![Platform](https://img.shields.io/badge/platform-Windows-blue?style=flat-square&logo=windows)
-![OBS](https://img.shields.io/badge/obs-%3E=24.0-brightgreen?style=flat-square)
-![Streamlink](https://img.shields.io/badge/streamlink-latest-brightgreen?style=flat-square)
-![I18N](https://img.shields.io/badge/i18n-en%7Cja%7Ccn-lightgrey?style=flat-square)
-[![Size](https://img.shields.io/badge/size-24.1MB-brightgreen?style=flat-square)](https://github.com/dd-center/obs-streamlink/releases/latest)
-[![License](https://img.shields.io/github/license/dd-center/obs-streamlink?style=flat-square)](https://github.com/dd-center/obs-streamlink/blob/master/LICENSE)
+![Platform](https://img.shields.io/badge/platform-Windows%20x64-blue?style=flat-square&logo=windows)
+![OBS](https://img.shields.io/badge/obs-33.x-brightgreen?style=flat-square)
+![Python](https://img.shields.io/badge/python-3.12%20embedded-blue?style=flat-square)
+![Streamlink](https://img.shields.io/badge/streamlink-8.6.3-brightgreen?style=flat-square)
+[![License](https://img.shields.io/github/license/UVJkiNTQ/obs-streamlink?style=flat-square)](https://github.com/UVJkiNTQ/obs-streamlink/blob/master/LICENSE)
 
 </div>
 
-[OBS](https://obsproject.com/) source plugin to receive stream using [Streamlink](https://streamlink.github.io/).
+[OBS Studio](https://obsproject.com/) source plugin to receive livestreams directly using [Streamlink](https://streamlink.github.io/).
+
+> **Fork Notice**: This repository is a maintained fork of [dd-center/obs-streamlink](https://github.com/dd-center/obs-streamlink) updated for **OBS Studio 33** and **Streamlink 8.x** on **Windows x64**.
+
+## 📌 Fork Support Matrix & Changes
+
+| Item | Status |
+| --- | --- |
+| **OBS Studio** | **OBS 33.x** (built & tested against OBS 33.0.3, using the OBS 33 `plugins/obs-streamlink/` layout) |
+| **Platform** | **Windows x64** only (macOS / Linux are not supported) |
+| **Bundled Runtime** | Embedded **Python 3.12** + **Streamlink 8.6.3** + **FFmpeg 5.1.2** (`avcodec-59`), no system Python required |
+| **Hardware Decoding** | Supported (D3D11VA / DXVA2) with automatic fallback to software decoding |
+| **Distribution** | Inno Setup EXE installer (`obs-streamlink-installer.exe`) & ZIP package (`obs-streamlink-obs33-windows-x64.zip`) |
+
+### Key changes since upstream
+- Ported to **OBS 33** and its plugin directory layout (`%ProgramData%\obs-studio\plugins\obs-streamlink` for installed OBS, `<OBS root>\plugins\obs-streamlink` for portable OBS).
+- Upgraded the bundled runtime from Python 3.8 to **Python 3.12 + Streamlink 8.x**.
+- Fixed hardware-decoding black screen (`sw_frame` unref before HW transfer), added HW-to-SW fallback, and fixed HW frame scaling.
+- Fixed major memory leaks (16 MB `AVIOContext`/`read_buffer` leak per open/close, Python C API refcount leaks), `hide`/`restart` vs `read_packet` use-after-free races, and `obs_source_info` registration truncation (`icon_type`, `media_restart`, `media_stop`).
+- Fixed saved stream definition loading, Studio Mode preview updates, restart hotkey behavior, and missing/garbled locale strings.
+- Added automated GitHub Actions builds producing both an Inno Setup installer and a portable ZIP package.
 
 ## 👏 Screenshots
 
-![Screenshot1](https://raw.githubusercontent.com/dd-center/obs-streamlink/master/.github/img1.jpg)
+![Screenshot1](https://raw.githubusercontent.com/UVJkiNTQ/obs-streamlink/master/.github/img1.jpg)
 
-![Screenshot2](https://raw.githubusercontent.com/dd-center/obs-streamlink/master/.github/img2.jpg)
+![Screenshot2](https://raw.githubusercontent.com/UVJkiNTQ/obs-streamlink/master/.github/img2.jpg)
 
 ## 🌟 Features
 
-- Broadcast using **ONLY OBS**. No Chrome. No Webpage. No stream transformer. No extra environment. No extra applications.
-
-- **HANDY** as you only need to provide channel link. No other configurations.
-
-- **ISOLATED AUDIO** with no need to close all other applications playing sound. The audio from livestream will go directly into OBS, enabling you to even rebroadcast multiple livestreams simultaneously! You can use a
-
-- Using powerful [**Streamlink**](https://streamlink.github.io/) to resolve stream. Born with powerful plugins and community support.
-
-- Support almost all streaming platforms from worldwide because streamlink has a lot of [plugins](https://streamlink.github.io/plugin_matrix.html) and has a strong community.
-
-- Support all Streamlink options so it's able to meet all your needs.
-
-- Lowest performance consumption as it uses only OBS core modules. It will use **NO MORE THAN 10% of CPU** when playing. (Plugin + OBS, on a Ryzen 5900HS)
-
-- Custom Streamlink arguments to match your requirements!
+- Broadcast using **ONLY OBS**. No Chrome, no webpage, no external stream relay, and no extra environment required.
+- **Handy**: just provide the channel URL.
+- **Isolated Audio**: livestream audio goes directly into OBS, allowing you to monitor or rebroadcast multiple streams simultaneously without capturing desktop audio.
+- Powered by [**Streamlink**](https://streamlink.github.io/) and its [plugin ecosystem](https://streamlink.github.io/plugin_matrix.html).
+- Supports custom Streamlink options (including proxies and platform-specific arguments) via JSON.
+- Low CPU overhead using OBS's native media playback pipeline (with optional hardware decoding).
 
 ## 🔔 Requirements
 
-OBS Only (tested with OBS 33, requires >=28.0). The plugin ships its own Python 3.12 runtime, so no system Python is needed.
+- **Windows x64**
+- **OBS Studio 33.x**
+- No system Python installation is required (Python 3.12 and Streamlink are bundled).
 
 ## 💨 Install
 
-Just download the installer from the [latest release](https://github.com/dd-center/obs-streamlink/releases/latest) and run it. The installer will check and verify the OBS install path automatically so just click next and finish.
+Download from the [latest release](https://github.com/UVJkiNTQ/obs-streamlink/releases/latest):
+
+- **Installer (recommended)**: run `obs-streamlink-installer.exe`. It detects your OBS Studio installation (standard or portable) and installs the plugin to the right OBS 33 plugin directory automatically.
+- **ZIP package**: extract `obs-streamlink-obs33-windows-x64.zip` over `%ProgramData%\obs-studio` (for installed OBS) or over your portable OBS root folder (so that `plugins\obs-streamlink\obs-streamlink.dll` exists).
 
 ## 🛠 Building (Windows)
 
-A GitHub Actions workflow (`.github/workflows/build-windows.yml`) builds the plugin on `windows-2022`. Fork the repo, enable Actions in the fork, then push to `master` (or run the workflow manually). It produces:
+A GitHub Actions workflow (`.github/workflows/build-windows.yml`) builds the plugin on `windows-2022`. Push to `master` or trigger the workflow manually to produce:
 
 - `obs-streamlink-windows-x64-dll` – the plugin DLL only.
-- `obs-streamlink-obs33-windows-x64` – a ready-to-use OBS 33 package (`plugins/obs-streamlink/` with Python 3.12, Streamlink and FFmpeg 5.1). Extract it over the portable OBS root, or over `%ProgramData%\obs-studio` for an installed OBS.
+- `obs-streamlink-obs33-windows-x64` – ready-to-use OBS 33 ZIP package (`plugins/obs-streamlink/` with Python 3.12, Streamlink 8.6.3, and FFmpeg 5.1.2).
+- `obs-streamlink-obs33-windows-x64-installer` – Inno Setup EXE installer (`obs-streamlink-installer.exe`).
 
-The workflow takes OBS 33 headers from the `obs-studio` git tag, generates the `obs.lib`/`w32-pthreads.lib` import libraries from the official OBS 33 release, and uses FFmpeg 5.1.2 from `obs-deps` because the bundled `media-playback` code targets `avcodec-59`.
-
+The workflow fetches OBS 33 headers from the `obs-studio` git tag, generates `obs.lib`/`w32-pthreads.lib` from the official OBS 33 release, and links against FFmpeg 5.1.2 from `obs-deps` (`avcodec-59`).
 
 ## 👉 Usage
 
-- Add a `StreamlinkSource` in your scene.
+- Add a `Streamlink Source` to your scene.
+- Paste your channel URL and click `Refresh Definitions`. Configure HTTP/HTTPS proxy under Advanced Settings if needed.
+- Choose a stream definition (or leave the default `best`) and click OK.
+- For custom Streamlink arguments, enter a JSON object in **Streamlink options**, e.g. `{"http-cookies": "Foo: Bar"}`.
+- To add custom Streamlink plugins, place `.py` files in the bundled `streamlink/plugins` directory:
+  - Installed OBS: `%ProgramData%\obs-studio\plugins\obs-streamlink\data\Python312\Lib\site-packages\streamlink\plugins`
+  - Portable OBS: `<OBS root>\plugins\obs-streamlink\data\Python312\Lib\site-packages\streamlink\plugins`
+  (`plugin-dirs` Streamlink option is not supported.)
 
-- Paste your channel link and click `Refresh Source List`. Set up proxy server address if you need.
+## 💬 Bugs & Issues
 
-- Choose a source from the list (or automatically the best) and click OK. Your stream is now ready.
-
-- If custom Streamlink arguments is needed, put it in an JSON object, for example: `{"http-proxy":"http://localhost:1080", "https-proxy":"http://localhost:1080", "ffmpeg-verbose": true, "ffmpeg-verbose-path": "test.txt"}`
-
-- If you want to add custom plugins, place the `.py` files in the bundled runtime's `streamlink/plugins` directory, e.g. `(OBS root)plugins/obs-streamlink/data/Python312/Lib/site-packages/streamlink/plugins` (OBS 33 layout) or `(OBS root)data/obs-plugins/obs-streamlink/Python312/Lib/site-packages/streamlink/plugins` (legacy layout). `plugin-dirs` Streamlink option is not supported.
-
-## ⚡ Performance
-
-It won't consume more than 10% of CPU if there's only an instance in the active scene. Tested on several processors.
-
-## 💬 BUGs & Issues
-
-Feel free to [open issues](https://github.com/dd-center/obs-streamlink/issues/new).
+Feel free to [open an issue](https://github.com/UVJkiNTQ/obs-streamlink/issues/new). When reporting playback issues, please attach the OBS log containing lines starting with `MP:` and `[Streamlink Source]`.
 
 ## 💻 Contributions
 
-PRs are welcome! Feel free to contribute on this project.
+PRs are welcome! Upstream credit goes to [dd-center/obs-streamlink](https://github.com/dd-center/obs-streamlink).
 
-## ⚠ LICENSE
+## ⚠ License
 
 GPL-v3.0
