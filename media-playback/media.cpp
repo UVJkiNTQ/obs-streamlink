@@ -391,17 +391,19 @@ static void mp_media_next_audio(mp_media_t *m)
 	struct obs_source_audio audio = {0};
 	AVFrame *f = d->frame;
 	int channels;
-	if (avformat_version() < AV_VERSION_INT(59, 19, 100))
-		channels = f->channels;
-	else
-	    channels = f->ch_layout.nb_channels;
 
+	/* d->frame is NULL until the first frame has been decoded */
 	if (!mp_media_can_play_frame(m, d))
 		return;
 
 	d->frame_ready = false;
 	if (!m->a_cb)
 		return;
+
+	if (avformat_version() < AV_VERSION_INT(59, 19, 100))
+		channels = f->channels;
+	else
+	    channels = f->ch_layout.nb_channels;
 
 	for (size_t i = 0; i < MAX_AV_PLANES; i++)
 		audio.data[i] = f->data[i];

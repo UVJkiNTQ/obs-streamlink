@@ -35,6 +35,13 @@ bool obs_module_load(void)
 	}
 
 	streamlink::Initialize();
+	if (!streamlink::loaded)
+	{
+		// Without a working interpreter + streamlink module every source
+		// would fail to create (or crash taking the GIL), so don't register.
+		blog(LOG_ERROR, "[Streamlink Source] Failed to initialize streamlink source!! See the errors above.");
+		return false;
+	}
 	obs_register_source(&streamlink_source_info);
 	return true;
 }

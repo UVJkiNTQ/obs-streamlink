@@ -166,10 +166,11 @@ static bool refresh_definitions(obs_properties_t* props, obs_property_t* prop, v
 
 	streamlink::ThreadGIL state;
 	try {
+		// Fetch first so a failure keeps the current list intact.
+		auto streams = s->streamlink_session->GetStreamsFromUrl(fetch_url);
 		obs_property_t* list = obs_properties_get(props, DEFINITIONS);
 		obs_property_list_clear(list);
 		s->available_definitions.clear();
-		auto streams = s->streamlink_session->GetStreamsFromUrl(fetch_url);
 		for (auto& stream : streams) {
 			const char* definition = stream.first.c_str();
 			obs_property_list_add_string(list, definition, definition);
@@ -218,8 +219,16 @@ static obs_properties_t *streamlink_source_getproperties(void *data)
 	}, s);
 	{
 		std::lock_guard<std::mutex> lock(s->media_mutex);
-		for (const auto& def : s->available_definitions)
+		bool has_current_def = false;
+		for (const auto& def : s->available_definitions) {
 			obs_property_list_add_string(prop, def.c_str(), def.c_str());
+			if (def == s->definitions)
+				has_current_def = true;
+		}
+		// The list is only filled by "refresh"; keep the saved choice
+		// selectable so the combo box isn't empty after restarting OBS.
+		if (!has_current_def && !s->definitions.empty())
+			obs_property_list_add_string(prop, s->definitions.c_str(), s->definitions.c_str());
 	}
 	prop = obs_properties_add_button2(props, REFRESH_DEFINITIONS, obs_module_text(REFRESH_DEFINITIONS), refresh_definitions, s);
 #ifndef __APPLE__
